@@ -142,6 +142,10 @@ class Config:
     ffmpeg: str = "auto"              # path, "auto" (PATH, $FOREMAN_HOME/bin, Homebrew), or "" for none
     min_headroom_gb: float = HEADROOM_GB
     max_resident_models: int = 3      # mlx-serve's --max-resident-models (default 3)
+    mlx_start_cmd: list = field(default_factory=list)  # how to start mlx-serve when it is not running, as an
+                                      # argument list such as ["/usr/bin/open", "-g", "-a",
+                                      # "/Applications/MLX-Serve.app"]: gpud runs it when the engine stops
+                                      # answering (never while asleep). Empty: gpud never starts it.
     foreign_models: list = field(default_factory=list)  # catalog models that are always someone else's:
                                       # gpud never loads, unloads or claims them (it may use a resident brain)
     use_foreign_brains: bool = True   # a brain someone else loaded may serve gpud's brain jobs, read-only
@@ -257,6 +261,12 @@ def load_config(path: str | None = None, env=None, **overrides) -> Config:
     cfg.foreign_models = [catalog_model(m, f"{path}: foreign_models") for m in cfg.foreign_models]
     if number(cfg.min_headroom_gb) is None or cfg.min_headroom_gb < 0:
         raise ValueError(f"{path}: min_headroom_gb must be a number >= 0")
+    cmd = cfg.mlx_start_cmd
+    if not isinstance(cmd, (list, tuple)) or not all(isinstance(a, str) and a and "\x00" not in a for a in cmd) \
+            or (cmd and not os.path.isabs(cmd[0])) or len(cmd) > 16:
+        raise ValueError(f"{path}: mlx_start_cmd must be a list of at most 16 arguments whose first is an absolute "
+                         f"path, such as [\"/usr/bin/open\", \"-g\", \"-a\", \"/Applications/MLX-Serve.app\"]")
+    cfg.mlx_start_cmd = list(cmd)
     usable = cfg.policy().usable_gb
     brain = catalog()[BRAIN_PRIMARY]
     if usable < brain.size_gb:
@@ -310,6 +320,9 @@ class ComfyConfig:
     port: int = 8188
     graphs_dir: str = ""               # graph templates (default: $FOREMAN_HOME/comfyui/graphs)
     plan_gb: float = 60.0              # planned footprint per media phase (the catalog size gpud plans with)
+    run_floor_gb: float = 12.0         # a running graph is stopped when less than this is free twice in a row,
+    swap_growth_gb: float = 4.0        # ... or swap grew by more than this since its job began (0: rule off),
+    mem_cooldown_s: float = 300.0      # ... and ComfyUI is not started again for this long after such a stop
     start_timeout_s: float = 240.0
     exit_after_job: bool = True        # stop the server after every job (POST /free first)
     extra_args: tuple = ()
@@ -326,6 +339,9 @@ class ComfyConfig:
         cfg = cls(**data)
         if not isinstance(cfg.port, int) or not 1 <= cfg.port <= 65535:
             raise ValueError("comfyui_options.port must be a TCP port")
+        for key in ("run_floor_gb", "swap_growth_gb", "mem_cooldown_s"):
+            if number(getattr(cfg, key)) is None or getattr(cfg, key) < 0:
+                raise ValueError(f"comfyui_options.{key} must be a number >= 0")
         if number(cfg.plan_gb) is None or not 1 <= cfg.plan_gb <= 200:
             raise ValueError("comfyui_options.plan_gb must be a number in 1..200")
         return cfg
@@ -339,7 +355,7 @@ def build_engine(cfg: Config, brain=None, **kw):
                           artifacts_dir=cfg.artifacts_dir, brain=brain, min_headroom_gb=cfg.min_headroom_gb,
                           max_resident_models=cfg.max_resident_models or None, stall_after=cfg.stall_after,
                           stall_kinds=cfg.stall_kinds, forbidden=FORBIDDEN, keep_raw_frames=cfg.keep_raw_frames,
-                          **kw)
+                          start_cmd=cfg.mlx_start_cmd, **kw)
 
 
 def build_planner(cfg: Config, **kw):
@@ -363,7 +379,7 @@ def build_engines(cfg: Config, brain=None, pipeline=None, mlx=None) -> dict:
     the on-demand ComfyUI server (started only when a job needs it)."""
     from .adapters.comfyui import ComfyUIEngine
     from .adapters.local import LocalEngine
-    from .adapters.mlx_serve import vm_stat_available_gb
+    from .adapters.mlx_serve import swap_used_gb, vm_pressure_level, vm_stat_available_gb
     mlx = mlx or build_engine(cfg, brain=brain)
     pipeline = pipeline or build_pipeline(cfg)
     cc = cfg.comfy_config()
@@ -372,6 +388,9 @@ def build_engines(cfg: Config, brain=None, pipeline=None, mlx=None) -> dict:
                           graphs_dir=cc.graphs_dir or os.path.join(cfg.home, "comfyui", "graphs"),
                           artifacts_dir=cfg.artifacts_dir, home=cfg.home, min_headroom_gb=cfg.min_headroom_gb,
                           mem_probe=vm_stat_available_gb, media_probe=mlx.resident_media,
+                          pressure_probe=vm_pressure_level, swap_probe=swap_used_gb,
+                          run_floor_gb=cc.run_floor_gb, swap_growth_gb=cc.swap_growth_gb,
+                          mem_cooldown_s=cc.mem_cooldown_s,
                           start_timeout_s=cc.start_timeout_s, exit_after_job=cc.exit_after_job,
                           extra_args=cc.extra_args, name=COMFY_ENGINE)
     return {ENGINE: mlx, LOCAL_ENGINE: local, COMFY_ENGINE: comfy}

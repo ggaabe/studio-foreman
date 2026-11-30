@@ -318,7 +318,13 @@ class R1ComfyProcess(ComfyBase):
         self.assertEqual(p.status, "failed")
         self.assertNotEqual(p.reason, "rejected", "a dead server is the machine's fault, not the graph's")
         self.assertEqual(eng.resident_models(), set())
-        self.assertEqual(self.start(eng).state, "ready", "the next load starts a fresh server")
+        # a SIGKILL nobody here sent is the system's memory killer as far as Foreman can tell: the next start
+        # is deferred for the cooldown (gpud waits; the job is not failed again), then a fresh server starts
+        st = self.start(eng)
+        self.assertEqual((st.state, st.deferred), ("failed", True))
+        self.assertIn("was stopped for memory", st.error)
+        eng._mem_hold = (0.0, "over")
+        self.assertEqual(self.start(eng).state, "ready", "after the wait the next load starts a fresh server")
         self.assertNotEqual(eng._pid, pid)
 
 

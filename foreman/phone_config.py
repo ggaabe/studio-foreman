@@ -78,6 +78,11 @@ class PhoneConfig:
     hint_every_s: float = 600.0       # at most one polite answer to text it does not understand per this
     resend_max: int = 20              # /queue and `phone resend`: at most this many messages
     reject_tags: bool = True          # after Reject, the buttons ask what was wrong (reason tags, then Done)
+    page_repeat_h: float = 6.0        # an open page that means Foreman is stuck (engine lost, no brain, SAFE mode)
+                                      # is sent again after this many hours, then at twice the gap each time, at
+                                      # most a day apart; 0: once only. Never while Foreman sleeps
+    expiry_warn_days: float = 2.0     # a draft that leaves the review queue within this many days gets one
+                                      # warning; 0: none
 
     @classmethod
     def from_dict(cls, data) -> "PhoneConfig":

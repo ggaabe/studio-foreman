@@ -112,7 +112,10 @@ CREATE TABLE IF NOT EXISTS supervisor_state (
   t_mono          REAL,                           -- monotonic source reading at t_now
   instances       TEXT NOT NULL DEFAULT '{}',     -- {engine: server instance id} (a change = restart)
   observed_gb     TEXT NOT NULL DEFAULT '{}',     -- {model: {gb, engine, instance}}: largest size seen
-  owners_init     INTEGER NOT NULL DEFAULT 0      -- model_owners was seeded (once, from the event log)
+  owners_init     INTEGER NOT NULL DEFAULT 0,     -- model_owners was seeded (once, from the event log)
+  asleep          INTEGER NOT NULL DEFAULT 0,     -- the owner put Foreman to sleep (`sleep` / `wake`)
+  asleep_since    REAL,
+  asleep_note     TEXT
 );
 INSERT OR IGNORE INTO supervisor_state (id) VALUES (1);
 
@@ -262,6 +265,7 @@ CREATE TABLE IF NOT EXISTS phone_messages (
   error       TEXT,
   created_at  REAL NOT NULL,
   sent_at     REAL,
+  warned_at   REAL,                              -- a draft: when its "about to expire" warning went out
   UNIQUE(item, kind)
 );
 CREATE INDEX IF NOT EXISTS phone_messages_msg ON phone_messages(message_id);
@@ -293,12 +297,14 @@ _MIGRATIONS = {
                          ("orphans", "TEXT NOT NULL DEFAULT '[]'"),
                          ("t_now", "REAL"), ("t_wall", "REAL"), ("t_mono", "REAL"),
                          ("instances", "TEXT NOT NULL DEFAULT '{}'"), ("observed_gb", "TEXT NOT NULL DEFAULT '{}'"),
-                         ("owners_init", "INTEGER NOT NULL DEFAULT 0")],
+                         ("owners_init", "INTEGER NOT NULL DEFAULT 0"),
+                         ("asleep", "INTEGER NOT NULL DEFAULT 0"), ("asleep_since", "REAL"), ("asleep_note", "TEXT")],
     "planner_state": [("engine_fail_streak", "INTEGER NOT NULL DEFAULT 0")],
     "model_owners": [("server_id", "TEXT")],
     "plan_items": [("reserved_slot", "INTEGER NOT NULL DEFAULT 0"), ("fail_class", "TEXT"), ("counted", "INTEGER"),
                    ("count_note", "TEXT"), ("verdict_tags", "TEXT")],
-    "phone_messages": [("note_ids", "TEXT NOT NULL DEFAULT '[]'"), ("tags", "TEXT"), ("pick_of", "INTEGER")],
+    "phone_messages": [("note_ids", "TEXT NOT NULL DEFAULT '[]'"), ("tags", "TEXT"), ("pick_of", "INTEGER"),
+                       ("warned_at", "REAL")],
     "phone_state": [("pair_id", "TEXT"), ("bot_id", "INTEGER")],
 }
 
@@ -352,10 +358,19 @@ class Store:
             have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             for name, decl in cols:
                 if name not in have:
-                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                    self._add_column(table, name, decl)
         self.conn.executescript(SCHEMA)
         self.conn.execute("CREATE INDEX IF NOT EXISTS jobs_lineage ON jobs(root_id, content_key)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_key)")
+
+    def _add_column(self, table: str, name: str, decl: str) -> None:
+        """ALTER TABLE ADD COLUMN that another process may have just run (gpud and the phone service
+        start together on a database from before the column): its "duplicate column" is success."""
+        try:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" not in str(e).lower():
+                raise
 
     def close(self) -> None:
         if not self.closed:

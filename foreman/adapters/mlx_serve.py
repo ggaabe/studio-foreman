@@ -214,6 +214,36 @@ def vm_stat_available_gb(timeout: float = 2.0) -> float | None:
     return pages * page / 1e9 if found else None
 
 
+def vm_pressure_level(timeout: float = 2.0) -> int | None:
+    """The kernel's own memory pressure level (kern.memorystatus_vm_pressure_level: 1 normal,
+    2 warning, 4 critical), or None when it cannot be read (off macOS)."""
+    exe = "/usr/sbin/sysctl"
+    if not os.path.exists(exe):
+        return None
+    try:
+        out = subprocess.run([exe, "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True,
+                             timeout=timeout, check=False, env=dict(os.environ, LC_ALL="C")).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return int(out) if out.isdigit() else None
+
+
+def swap_used_gb(timeout: float = 2.0) -> float | None:
+    """Swap in use (vm.swapusage), in GB (1e9), or None when it cannot be read."""
+    exe = "/usr/sbin/sysctl"
+    if not os.path.exists(exe):
+        return None
+    try:
+        out = subprocess.run([exe, "-n", "vm.swapusage"], capture_output=True, text=True, timeout=timeout,
+                             check=False, env=dict(os.environ, LC_ALL="C")).stdout  # a decimal point, whatever the locale
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"used = ([0-9.]+)([KMG])", out)
+    if not m:
+        return None
+    return float(m.group(1)) * {"K": 1024.0, "M": 1024.0 ** 2, "G": 1024.0 ** 3}[m.group(2)] / 1e9
+
+
 class _Load:
     def __init__(self, ticket: str, model: str, timeout_s: float):
         self.ticket, self.model, self.timeout_s = ticket, model, timeout_s
@@ -322,9 +352,14 @@ class MlxServeEngine:
                  sample_frames: int = 4, sample_max_side: int = 512, stall_after: int | None = None,
                  stall_kinds=None, forbidden=FORBIDDEN_PATTERNS, ffmpeg: str | None = "auto",
                  preserve_default: bool = True, keep_raw_frames: bool = False, input_roots=None,
-                 companions=None):
+                 companions=None, start_cmd=None, spawn=None):
         split_url(base_url)  # validate early
         self.name = name
+        # The owner's command that starts the server when it is not running (Config.mlx_start_cmd, such
+        # as ["/usr/bin/open", "-g", "-a", "/Applications/MLX-Serve.app"]): gpud runs it when the engine
+        # has not answered for a while (revive). Empty: gpud never starts it.
+        self.start_cmd = [str(a) for a in (start_cmd or ())]
+        self._spawn_cmd = spawn or subprocess.Popen
         self.base_url = base_url.rstrip("/")
         self.catalog = dict(catalog if catalog is not None else CATALOG)
         self.model_dir = os.path.expanduser(model_dir)
@@ -940,6 +975,30 @@ class MlxServeEngine:
         log.warning("terminate() refused: mlx-serve is run by MLX-Serve.app (MLXCore), not by gpud. Foreman "
                     "never stops or restarts it; a human must decide (SAFE mode pages one).")
         return False
+
+    def revive(self) -> bool:
+        """Start the server when it does not answer: run the owner's start command (no shell, in a
+        session of its own). Only ever a start: a server that answers, with an error status too, is
+        left alone, nothing is stopped, and with no command configured this does nothing. The
+        command is given 5 s to fail; one still running then is the server itself (or a launcher
+        that stays up) and is left to run, never waited for or killed. True unless it exited
+        non-zero (whether the server then answers is what gpud's next calls find out)."""
+        if not self.start_cmd:
+            return False
+        try:
+            json_call(self.base_url, "GET", "/v1/models", timeout=self.call_timeout_s)
+            return False  # it answers after all: nothing to start
+        except HttpError:
+            return False  # it answered (with a status): it runs
+        except Exception:  # noqa: BLE001 - no answer at all is the outage being repaired
+            pass
+        log.warning("mlx-serve does not answer: running the start command %s", self.start_cmd)
+        proc = self._spawn_cmd(self.start_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return proc.wait(timeout=5.0) == 0
+        except subprocess.TimeoutExpired:
+            return True
 
     # ------------------------------------------------------------------ runs
 

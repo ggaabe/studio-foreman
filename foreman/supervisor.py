@@ -12,6 +12,9 @@ The brain-return guarantee rests on these rules:
   * queued continuations outrank everything (requests are clamped below them), and when idle
     the scheduler reloads the brain;
   * no brainless stretch is scheduled beyond MAX_BRAINLESS_S;
+  * the owner may put gpud to sleep (`sleep` / `wake`, persisted, so it holds across restarts):
+    asleep it starts nothing, lets what runs finish, unloads every model it loaded itself (the
+    brain too) and pages nobody about a missing brain or engine; what is queued waits for `wake`;
   * nothing an engine, a validator, a pager or the LLM does can kill the supervisor: every
     adapter call, every job and every tick phase runs inside an exception boundary, and a
     failure there becomes a recorded outcome (engine unreachable -> lost -> page; a job gpud
@@ -342,7 +345,33 @@ class Supervisor:
             self.store.set_state(safe=0, safe_reason=None, safe_engine=None, safe_epoch=st["safe_epoch"] + 1,
                                  ladder={})
             self.store.event(now, "safe_mode_cleared", None)
+            self._close_pages("safe_mode", now, "SAFE mode cleared")
         self._safe_engine = None
+
+    def sleep(self, note: str | None = None) -> bool:
+        """Human-only: put gpud to sleep (see the module docstring). True if it was awake."""
+        now = self._now()
+        with self.store.tx():
+            st = self.store.state()
+            if st["asleep"]:
+                return False
+            self.store.set_state(asleep=1, asleep_since=now, asleep_note=(str(note)[:300] if note else None))
+            self.store.event(now, "sleep_requested", None, note=(str(note)[:300] if note else None))
+        return True
+
+    def wake(self) -> bool:
+        """Human-only: wake gpud. True if it was asleep. asleep_since stays until the leader has done
+        its waking work (_on_woken), so that work is not lost if no gpud ticks between this write
+        and a restart."""
+        now = self._now()
+        with self.store.tx():
+            st = self.store.state()
+            if not st["asleep"]:
+                return False
+            self.store.set_state(asleep=0)
+            self.store.event(now, "woken", None, slept_s=now - st["asleep_since"] if st["asleep_since"] is not None
+                             else None)
+        return True
 
     def recover(self) -> None:
         """Startup reconciliation of the DB against what the engines actually report. A standby
@@ -386,16 +415,22 @@ class Supervisor:
         with self.store.tx():
             self._persist_time()
         self.crash_hook("tick_start")
+        st0 = self.store.state()
+        asleep = bool(st0["asleep"])
+        if not asleep and st0["asleep_since"] is not None:  # woken, and the waking work is still to do
+            self._phase("woken", self._on_woken, now)
         self._phase("observe", lambda t: self._observe(t, fresh=True), now)
         self._phase("loads", self._check_load, now)
         self._phase("running", self._check_running, now)
-        self._phase("engines", self._check_engines, now)
+        if not asleep:  # asleep: an engine the owner quit is not an outage to page about
+            self._phase("engines", self._check_engines, now)
         self._phase("fire", self._fire_continuations, now)
         self._phase("orphans", self._clean_orphans, now)
         if self.planner is not None:
             self._phase("planner_upkeep", lambda t: self.planner.upkeep(self, t), now)
-            self._phase("planner", lambda t: self.planner.maybe_plan(self, t), now)
-        self._phase("schedule", self._schedule, now)
+            if not asleep:
+                self._phase("planner", lambda t: self.planner.maybe_plan(self, t), now)
+        self._phase("schedule", self._sleep_step if asleep else self._schedule, now)
         self._phase("page", self._page_humans, now)
         self._phase("observe", self._observe, now)
 
@@ -634,10 +669,15 @@ class Supervisor:
         now = self._t()
         down_s, was_lost = now - h["down_since"], bool(h.get("lost"))
         h.update(down_since=None, lost=False)
+        h.pop("revives", None)
+        h.pop("revive_at", None)
         with self.store.tx():
             self.store.set_state(engine_health=self._health)
             self.store.event(now, "engine_recovered", None, engine=name, down_s=down_s, was_lost=was_lost,
                              errors=h.get("errors", 0))
+            if was_lost:  # the outage its page was about is over
+                self._close_pages("engine_lost", now, f"{name} answers again after {down_s:.0f}s",
+                                  idem=f"engine:{name}:{h.get('outage', 0)}")
 
     def _avail(self, name: str | None) -> bool:
         """Configured, answering, and not the engine that put gpud in (degraded) SAFE mode."""
@@ -647,8 +687,45 @@ class Supervisor:
 
     def _check_engines(self, now: float) -> None:
         for name, h in list(self._health.items()):
-            if h.get("down_since") is not None and not h.get("lost") and now - h["down_since"] >= self.p.engine_lost_s:
+            if h.get("down_since") is None:
+                continue
+            self._revive(name, h, now)
+            if not h.get("lost") and now - h["down_since"] >= self.p.engine_lost_s:
                 self._engine_lost(name, now)
+
+    def _revive(self, name: str, h: dict, now: float) -> None:
+        """An engine that has not answered for engine_revive_after_s is started again when its
+        adapter knows how (the optional revive(): the mlx-serve adapter runs the owner's start
+        command, which opens the app that serves it; it never stops or restarts a server that
+        runs). Tried again with a doubling backoff for as long as the engine stays down, lost or
+        not. Never in SAFE mode (automatic recovery has stopped), and never while gpud sleeps
+        (this phase does not run then)."""
+        fn = getattr(self.engines.get(name), "revive", None)
+        if not callable(fn) or self.store.state()["safe"] or now - h["down_since"] < self.p.engine_revive_after_s \
+                or now < (number(h.get("revive_at")) or 0.0):
+            return
+        n = int(number(h.get("revives")) or 0) + 1
+        try:
+            ok, err = bool(fn()), None
+        except Exception as e:  # a start command that fails is recorded, never an outage of its own
+            ok, err = False, f"{type(e).__name__}: {e}"[:300]
+        wait = min(self.p.engine_revive_max_backoff_s, self.p.engine_revive_backoff_s * 2 ** min(n - 1, 20))
+        h.update(revives=n, revive_at=now + wait)
+        with self.store.tx():
+            self.store.set_state(engine_health=self._health)
+            self.store.event(now, "engine_revive", None, engine=name, attempt=n, started=ok, error=err,
+                             down_s=round(now - h["down_since"], 1), next_in_s=wait)
+
+    def _close_pages(self, kind: str, now: float, note: str, idem: str | None = None) -> None:
+        """Resolve the open pages of `kind` (the one with this idempotency key, when given) whose
+        cause is over, so the owner is not asked to act on a problem that ended by itself. Called
+        inside a transaction."""
+        for job in self.store.jobs("awaiting_human"):
+            if job.kind != kind or (idem is not None and job.idempotency_key != idem):
+                continue
+            if self.store.update_job(job.id, expect_state="awaiting_human", state="resolved", finished_at=now,
+                                     outcome={"status": "resolved", "note": note, "resolved_at": now}):
+                self.store.event(now, "page_resolved", job.id, kind=job.kind, note=note, by="gpud")
 
     def _engine_lost(self, name: str, now: float) -> None:
         """An engine failed every call for engine_lost_s: fail what depends on it (so every
@@ -1215,6 +1292,7 @@ class Supervisor:
         st = self.store.state()
         self._safe_engine = st["safe_engine"] if st["safe"] else None
         known = self._known(st)
+        closing = False  # a brain came home: the "no brain and gpud cannot bring one back" page is over
         current: dict[str, str] = {}
         answered: set = set()
         for name in self.engines:
@@ -1257,6 +1335,7 @@ class Supervisor:
             updates["brainless_since"] = None
             events.append(("brain_returned", {"away_s": now - st["brainless_since"],
                                               "brains": sorted(self._usable_brains())}))
+            closing = True
         media = any(m in self.catalog and not self._is_brain(m) and self._ours(m) for m in current)  # gpud's own
         mode = ("safe" if st["safe"] else "media+brain" if brain and media else "brain" if brain
                 else "brainless" if media else "empty")
@@ -1268,6 +1347,8 @@ class Supervisor:
                     self.store.set_state(**updates)
                 for kind, data in events:
                     self.store.event(now, kind, None, **data)
+                if closing:
+                    self._close_pages("brain_blocked", now, "a brain is home again")
 
     # ------------------------------------------------------------------ loads
 
@@ -2252,6 +2333,51 @@ class Supervisor:
         self._safe_engine = engine
 
     # ------------------------------------------------------------------ scheduling
+
+    def _sleep_step(self, now: float) -> None:
+        """Asleep: nothing is dispatched and no brain is brought home. What already runs (or loads)
+        finishes; then every model gpud loaded itself is unloaded, the brain included, so its
+        memory goes back to the host. Someone else's models are never touched, and a model that
+        cannot be unloaded yet (its engine does not answer) is tried again on the next tick."""
+        st = self.store.state()
+        if st["loading"] or self.store.jobs(*ACTIVE) or (st["safe"] and not st["safe_engine"]):
+            return
+        self._idle_since = None
+        mine = [m for m in sorted(self._resident, key=lambda m: (self._is_brain(m), m))
+                if m in self.catalog and self._may_unload(m) and self._avail(self._resident[m])]
+        for m in mine:
+            try:
+                if self._unload(m, now, reason="asleep") == "wedged":
+                    return
+            except EngineUnavailable:
+                return
+        if not mine:
+            self._note(now, "asleep", st["asleep_since"], queued=len(self.store.queued_jobs()),
+                       note=st["asleep_note"])
+
+    def _on_woken(self, now: float) -> None:
+        """The first tick after `wake` (asleep is 0 and asleep_since is still set: durable, so a gpud
+        that restarts before this ran still does it): an engine that was down while gpud slept gets
+        a fresh engine_lost_s from now (it may have been quit on purpose for the sleep), unless it
+        was declared lost before the sleep began: that page stands until the engine answers."""
+        for h in self._health.values():
+            if h.get("down_since") is not None and not h.get("lost"):
+                h["down_since"] = now
+        self._noted.pop("asleep", None)
+        with self.store.tx():
+            st = self.store.state()
+            if st["asleep"]:
+                return  # put to sleep again since this tick read the state: nothing to wake
+            # Every wait gpud was counting when it fell asleep starts again now: a job that waited for
+            # memory (blocked) or a deferred load must get its full load_defer_max_s awake, and the
+            # brain's absence gpud answers for begins at the wake.
+            ladder = dict(st["ladder"] or {})
+            ladder.pop("blocked", None)
+            ladder.pop("deferred", None)
+            cols = {"asleep_since": None, "asleep_note": None, "engine_health": self._health, "ladder": ladder}
+            if st["brainless_since"] is not None:
+                cols["brainless_since"] = now
+            self.store.set_state(**cols)
 
     def _schedule(self, now: float) -> None:
         """One GPU job at a time. Continuations outrank everything; idle means 'bring the brain

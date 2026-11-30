@@ -790,7 +790,11 @@ PAGE_LABELS = {"human_review": "a person is needed", "engine_lost": "engine lost
                "planner_suspended": "planner suspended", "brain_blocked": "no brain can come back"}
 
 
-def page_body(job, private: bool = False) -> str:
+# Pages that mean Foreman cannot work until someone acts: sent again while they stay open (page_repeat_h).
+REMIND_KINDS = ("engine_lost", "brain_blocked", "safe_mode")
+
+
+def page_body(job, private: bool = False, note: str | None = None) -> str:
     payload = job.payload if isinstance(job.payload, dict) else {}
     label = PAGE_LABELS.get(job.kind, clean(job.kind, 40))
     reason = ("It is about work of a template flagged private: the details stay on the Studio "
@@ -801,6 +805,8 @@ def page_body(job, private: bool = False) -> str:
                      "on the Studio.")
     elif job.kind == "planner_suspended":
         lines.append("The suspension ends by itself; /resume ends it now.")
+    if note:
+        lines.append(clean(note, 200))
     return fit("\n".join(x for x in lines if x), BODY_MAX)
 
 
@@ -816,7 +822,8 @@ DRAFT_BUTTONS = {"review": (("Approve", "a"), ("Reject", "r")), "accepted": (("U
                  "rejected": (("Undo", "z"),)}
 DRAFT_STATUS = {"accepted": "Approved. Tap Used it once you have used it.", "rejected": "Rejected.",
                 "rejected-pruned": "Rejected; its files are pruned, so it can no longer be undone.",
-                "shipped": "Used.", "expired": "Expired: no verdict within 14 days, so its files were pruned.",
+                "shipped": "Used.", "expired": "Expired: no verdict in time. Its working files were pruned; its final "
+                                               "files stay on the Studio for a while.",
                 "failed": "No longer available.", "gone": "This draft no longer exists."}
 DESCRIBE = {"review": "waiting for your verdict", "accepted": "approved", "rejected": "rejected",
             "rejected-pruned": "rejected and pruned", "shipped": "used", "expired": "expired", "failed": "failed",
@@ -1221,7 +1228,7 @@ class Phone:
             parts = [self.send_outbox]
             if now >= self._next_refresh:
                 self._next_refresh = now + self.pc.refresh_s
-                parts.append(self.refresh)
+                parts += [self.refresh, self.remind]
             if self.pc.digest:
                 parts.append(self.maybe_digest)
             for fn in parts:
@@ -1530,6 +1537,22 @@ class Phone:
             st = cli.apply_planner(self.cfg, action, note="from the phone")
             self._say("Planner paused: gpud keeps running the queue. /resume to plan again." if action == "pause"
                       else f"Planner resumed ({st['state']}).", reply_to=mid)
+        elif cmd in ("/sleep", "/wake"):
+            from . import cli
+            if not self._still_bound(self._binding()):
+                return
+            sup = cli._client(self.cfg)
+            try:
+                changed = sup.sleep("from the phone") if cmd == "/sleep" else sup.wake()
+            finally:
+                sup.close()
+            if cmd == "/sleep":
+                self._say(("Foreman is asleep" if changed else "Foreman was asleep already")
+                          + ": it starts nothing new and unloads the models it loaded itself, once what runs now "
+                            "has finished. This holds across restarts. /wake ends it.", reply_to=mid)
+            else:
+                self._say("Foreman is awake: it runs the queue again and brings its brain home." if changed
+                          else "Foreman was awake already.", reply_to=mid)
         else:
             self._hint(mid)
 
@@ -1981,9 +2004,79 @@ class Phone:
             sent += 1
         return None
 
-    def deliver(self, kind: str, obj, claim: str, prev: dict | None, issue: int | None = None) -> dict:
+    def remind(self):
+        """Every refresh_s, at most one message per pass. An open page that means Foreman is stuck
+        (REMIND_KINDS) goes out again once it has been open page_repeat_h, then at twice the gap each
+        time, at most a day apart: one alert is easy to miss, and nothing else tells the owner that
+        no work can run. A draft that leaves the review queue within expiry_warn_days gets one
+        warning, as a reply to it. Nothing is repeated while Foreman sleeps: the owner did that."""
+        st = self.db().state()
+        now = self.clock()
+        if self.pc.pages and self.pc.page_repeat_h and not st.get("asleep"):
+            for job in self._open_pages():
+                row = self._row("page", job.id) if job.kind in REMIND_KINDS else None
+                if row is None or row["state"] != "sent" or row["sent_at"] is None:
+                    continue
+                copies = len(json.loads(row["old_ids"] or "[]"))  # delivered before this one (a failed send is none)
+                gap = min(86400.0, self.pc.page_repeat_h * 3600.0 * 2 ** min(copies, 30))
+                if now - row["sent_at"] < gap:
+                    continue
+                got = self._claim("page", job.id, resend=True)
+                if got is None:
+                    continue
+                self.deliver("page", job, *got,
+                             note=f"Still open after {max(1, round((now - row['created_at']) / 3600.0))} h: sent again.")
+                return None
+        return self.warn_expiring(now)
+
+    def warn_expiring(self, now: float):
+        days = self.pc.expiry_warn_days
+        queue = ledger.review_queue(self.db()) if days else []
+        if not queue:
+            return None
+        from . import cli
+        pcfg = self.cfg.planner_config()
+        sup = cli._client(self.cfg)
+        try:
+            t = sup._now()  # an item's times are supervisor time
+        finally:
+            sup.close()
+        for it in queue:
+            produced = it.get("produced_at")
+            left = None if produced is None else produced + pcfg.prune_unreviewed_days * 86400.0 - t
+            if left is None or not 0 < left <= days * 86400.0:
+                continue
+            row = self._row("draft", it["id"])
+            if row is None or row["state"] != "sent" or row["warned_at"] is not None or not row["message_id"]:
+                continue
+            hours = max(1, round(left / 3600.0))
+            keep = pcfg.keep_final_days
+            try:
+                self._say(f"This draft (job {it['job_id']}) leaves the review queue in about "
+                          + (f"{hours} h" if hours < 48 else f"{round(hours / 24.0)} days")
+                          + ": Approve or Reject it to settle it. After that its working files are deleted"
+                          + (f" and its final files are kept {keep:g} more days on the Studio." if keep
+                             else " with its final files."), reply_to=row["message_id"])
+            except TelegramError as e:
+                if e.code == 403:  # the chat refuses the bot: stop sending until it writes again, as a draft would
+                    self._set_state(blocked=1)
+                raise
+            for attempt in range(3):  # the warning is out: recording it must not lose to a busy database
+                try:
+                    self._update_row(row["id"], warned_at=now)
+                    break
+                except sqlite3.OperationalError:
+                    if attempt == 2:
+                        raise
+                    self.sleep(0.5)
+            return None
+        return None
+
+    def deliver(self, kind: str, obj, claim: str, prev: dict | None, issue: int | None = None,
+                note: str | None = None) -> dict:
         """Send one draft or page under a claim and record it. A Telegram failure that is worth
-        retrying puts the row back (with a retry time) and is raised, so the pass stops."""
+        retrying puts the row back (with a retry time) and is raised, so the pass stops. `note`: a
+        line added to a page that is sent again (remind)."""
         ref = obj["id"] if kind == "draft" else obj.id
         issue = issue if issue is not None else (prev or {}).get("issue", 0) + 1
         try:
@@ -1992,7 +2085,7 @@ class Phone:
                 media, msg, body = self._send_draft(obj, issue, view)
             else:
                 view = str(obj.state)
-                body = page_body(obj, self._page_private(obj))
+                body = page_body(obj, self._page_private(obj), note)
                 msg = self._say(body, markup=self.keyboard("page", ref, issue, view))
                 media = "text"
         except BaseException as e:
@@ -2238,7 +2331,8 @@ class Phone:
             sup.close()
         lines = ["Foreman status"]
         age = time.time() - st["t_wall"] if st.get("t_wall") else None
-        lines.append(f"gpud: {clean(st['mode'], 20)}" + (f", SAFE: {untrusted(st['safe_reason'], 160)}" if st["safe"] else "")
+        lines.append(f"gpud: {clean(st['mode'], 20)}" + (", asleep (/wake ends it)" if st.get("asleep") else "")
+                     + (f", SAFE: {untrusted(st['safe_reason'], 160)}" if st["safe"] else "")
                      + (f"; last tick {age:.0f} s ago" if age is not None else "; no tick recorded yet"))
         due = pst.get("next_due_in_s")
         lines.append(f"planner: {pst['state']}" + (f", next tick in {max(0, due) / 60:.0f} min"
@@ -2317,8 +2411,8 @@ def prev_state(prev: dict | None) -> str | None:
 
 
 HELP = ("Commands: /queue sends the drafts and pages waiting for you again, /status shows gpud and the planner, "
-        "/pause and /resume pause or resume the planner, /help shows this. Reply to a draft to add a note to "
-        "your verdict.")
+        "/pause and /resume pause or resume the planner, /sleep makes Foreman start nothing and unload its own "
+        "models until /wake, /help shows this. Reply to a draft to add a note to your verdict.")
 
 
 # ---------------------------------------------------------------- the CLI (python3 -m foreman.cli phone ...)

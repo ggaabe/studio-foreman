@@ -157,6 +157,7 @@ class PlannerConfig:
     kill_min_value_per_min: float = 2.0
     prune_rejected_days: float = 7.0
     prune_unreviewed_days: float = 14.0
+    keep_final_days: float = 180.0         # a finished draft that expired unreviewed keeps its final files this long
     min_disk_free_gb: float = 300.0
     artifacts_cap_gb: float = 150.0
     upkeep_s: float = 60.0                 # kill criteria, retention, template errors

@@ -93,6 +93,9 @@ class Policy:
     brain_job_expected_s: float = 30.0
     tick_slack_s: float = 5.0
     engine_lost_s: float = 120.0           # an engine failing every call this long is 'lost' -> page
+    engine_revive_after_s: float = 30.0    # an engine down this long is started again, if its adapter can (revive())
+    engine_revive_backoff_s: float = 60.0  # ... then after this, doubling up to
+    engine_revive_max_backoff_s: float = 3600.0
     max_clock_step_s: float = 30.0         # wall-clock jump treated as a step (no monotonic source)
     page_backoff_max_s: float = 60.0       # pager retry backoff ceiling
     unload_foreign: bool = True            # False: models outside the catalog are pinned, never unloaded

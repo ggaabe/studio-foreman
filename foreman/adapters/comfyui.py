@@ -15,9 +15,19 @@ when the job is done, so it never shares the GPU with an mlx-serve media model.
   * The memory rule: gpud unloads its own mlx-serve media models before the load (solo_media),
     and the load is deferred (gpud retries, and the job fails as an infrastructure failure after
     Policy.load_defer_max_s) while `media_probe()` reports any media model resident in mlx-serve
-    (someone else's too: the adapter asks the server itself) or free memory minus the planned
-    footprint would fall below `min_headroom_gb`. A server that is already up checks the same
+    (someone else's too: the adapter asks the server itself), free memory minus the planned
+    footprint would fall below `min_headroom_gb`, or the kernel reports memory pressure
+    (`pressure_probe()` at warning or critical). A server that is already up checks the same
     media rule again before every job and every graph.
+  * The memory guard: this adapter is the one authority that stops ComfyUI for memory. While a
+    graph runs it reads the host every `guard_every_s`; a critical pressure level, less than
+    `run_floor_gb` free twice in a row, or swap grown by more than `swap_growth_gb` since the
+    job began (swap already in use before it is not the job's doing) stops the server the usual
+    way and fails the run as `engine_error` (infrastructure, never charged to the work). The
+    next start is deferred for `mem_cooldown_s`, so a retry waits for memory instead of failing
+    the same way seconds later. A server that dies of SIGKILL nobody here sent (the system's
+    memory killer) is treated the same, when this process started it: one adopted from an earlier
+    gpud has no exit status to read, and its death is a plain crash.
   * A job is a list of graph ops: {"op": "graph", "graph": "<name>", "params": {...},
     "images": {"image_1": "<path>"}, "out": "<file in the work directory>"}. The graph is a
     template file <graphs_dir>/<name>.json in ComfyUI's API format with placeholders such as
@@ -253,6 +263,7 @@ class _Run:
         self.prompt_id = None
         self.beat = None
         self.t0 = time.monotonic()
+        self.guard_at, self.low, self.swap0 = 0.0, 0, None  # the memory guard's next reading, state
 
 
 class ComfyUIEngine:
@@ -261,7 +272,9 @@ class ComfyUIEngine:
                  artifacts_dir: str = "~/.foreman/artifacts", home: str = "~/.foreman", input_roots=None,
                  min_headroom_gb: float = 40.0, mem_probe=None, media_probe=None, start_timeout_s: float = 240.0,
                  exit_after_job: bool = True, extra_args=(), stop_wait_s: float = 20.0, unload_wait_s: float = 8.0,
-                 poll_s: float = 1.0, call_timeout_s: float = 5.0, name: str = "comfyui", popen=None):
+                 poll_s: float = 1.0, call_timeout_s: float = 5.0, name: str = "comfyui", popen=None,
+                 pressure_probe=None, swap_probe=None, run_floor_gb: float = 12.0, swap_growth_gb: float = 4.0,
+                 guard_every_s: float = 5.0, mem_cooldown_s: float = 300.0):
         self.name = name
         self.catalog = dict(catalog)
         self._mine = {m for m, s in self.catalog.items() if s.engine == name}
@@ -275,6 +288,10 @@ class ComfyUIEngine:
         self.input_roots = [self.artifacts_dir] + [os.path.expanduser(r) for r in (input_roots or [self.home])]
         self.min_headroom_gb = float(min_headroom_gb)
         self.mem_probe, self.media_probe = mem_probe, media_probe
+        self.pressure_probe, self.swap_probe = pressure_probe, swap_probe
+        self.run_floor_gb, self.swap_growth_gb = float(run_floor_gb or 0.0), float(swap_growth_gb or 0.0)
+        self.guard_every_s, self.mem_cooldown_s = float(guard_every_s), float(mem_cooldown_s)
+        self._mem_hold = None          # (monotonic time the next start may be tried, why it was stopped)
         self.start_timeout_s, self.exit_after_job = float(start_timeout_s), bool(exit_after_job)
         self.extra_args = [str(a) for a in (extra_args or ())]
         self.stop_wait_s, self.unload_wait_s = float(stop_wait_s), float(unload_wait_s)
@@ -542,6 +559,12 @@ class ComfyUIEngine:
         return ticket
 
     def _preflight(self, model: str) -> str | None:
+        hold = self._mem_hold
+        if hold is not None:
+            left = hold[0] - time.monotonic()
+            if left > 0:
+                return f"ComfyUI was stopped for memory ({hold[1]}): it is not started again for {left:.0f}s more"
+            self._mem_hold = None
         if self.media_probe is not None:
             try:
                 busy = sorted(self.media_probe() or ())
@@ -550,6 +573,11 @@ class ComfyUIEngine:
             if busy:
                 return (f"mlx-serve holds media model(s) {busy}: ComfyUI never runs beside an mlx-serve media model "
                         f"(gpud unloads its own first; someone else's must go before ComfyUI starts)")
+        if self.pressure_probe is not None:
+            level = number(self.pressure_probe())
+            if level is not None and level >= 2:
+                return (f"the system reports memory pressure ({'critical' if level >= 4 else 'warning'}): ComfyUI "
+                        f"is not started under it")
         if self.mem_probe is not None:
             avail = number(self.mem_probe())
             spec = self.catalog[model]
@@ -559,6 +587,48 @@ class ComfyUIEngine:
                 return (f"insufficient headroom for ComfyUI: {avail:.1f} GB free, it is planned at {spec.size_gb:g} GB "
                         f"and {self.min_headroom_gb:g} GB must stay free")
         return None
+
+    def _probe(self, fn) -> float | None:
+        try:
+            return number(fn()) if fn is not None else None
+        except Exception:  # noqa: BLE001 - a probe that fails is "unknown", never a reason to stop a run
+            return None
+
+    def _memory_trouble(self, run: _Run) -> str | None:
+        """What the host's memory says against the running graph (see "The memory guard" above), or
+        None. Read at most every guard_every_s."""
+        now = time.monotonic()
+        if now < run.guard_at:
+            return None
+        run.guard_at = now + self.guard_every_s
+        level = self._probe(self.pressure_probe)
+        if level is not None and level >= 4:
+            return "the system reports critical memory pressure"
+        swap = self._probe(self.swap_probe)
+        if swap is not None:
+            if run.swap0 is None:
+                run.swap0 = swap
+            elif self.swap_growth_gb and swap - run.swap0 > self.swap_growth_gb:
+                return (f"swap grew by {swap - run.swap0:.1f} GB while the graph ran (more than "
+                        f"{self.swap_growth_gb:g} GB): the host is out of memory for it")
+        avail = self._probe(self.mem_probe)
+        if avail is not None and self.run_floor_gb and avail < self.run_floor_gb:
+            run.low += 1
+            if run.low >= 2:
+                return f"only {avail:.1f} GB of memory is free (under the {self.run_floor_gb:g} GB floor)"
+        else:
+            run.low = 0
+        return None
+
+    def _stopped_for_memory(self, why: str) -> EngineTrouble:
+        """Stop the server (whatever exit_after_job says: a server left up would keep its memory and take the
+        retry at once) and hold the next start for mem_cooldown_s."""
+        self._mem_hold = (time.monotonic() + self.mem_cooldown_s, why[:200])
+        log.warning("ComfyUI stopped for memory: %s", why)
+        if self._ours_running():
+            self._free()
+            self._stop_process()
+        return EngineTrouble(f"stopped for memory: {why}")
 
     def _wait_ready(self, op: _Load) -> None:
         end = time.monotonic() + self.start_timeout_s
@@ -737,7 +807,8 @@ class ComfyUIEngine:
         """POST /free, then (exit_after_job) stop the server before the job reports its end, so the
         next media model never loads beside it."""
         if not self._ours_running():
-            return
+            self._forget()  # it died (or was stopped for memory): the next load starts a fresh server, and its
+            return          # instance id must not be the dead one's (gpud would fail that load as a restart)
         self._free()
         if self.exit_after_job:
             self._note(run, "stopping ComfyUI after the job (exit_after_job)")
@@ -1026,7 +1097,16 @@ class ComfyUIEngine:
             if run.cancel.is_set():
                 raise Cancelled("cancelled")
             if not self._ours_running():
+                with self._lock:
+                    proc = self._proc
+                if proc is not None and proc.poll() == -signal.SIGKILL and not run.cancel.is_set():
+                    # not Foreman's own stop (unload and close set the run's cancel before they signal)
+                    raise self._stopped_for_memory("the ComfyUI process was killed (SIGKILL) while the graph ran: the "
+                                                   "system's memory killer, or someone, stopped it")
                 raise ConnectionError("the ComfyUI process exited while the graph ran")
+            trouble = self._memory_trouble(run)
+            if trouble:
+                raise self._stopped_for_memory(trouble)
             try:
                 _, hist = json_call(self.base_url, "GET", f"/history/{urllib.parse.quote(prompt_id)}",
                                     timeout=self.call_timeout_s)

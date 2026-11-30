@@ -159,7 +159,23 @@ because the bad input was persisted and `recover()` walked into it again. Now:
   `engine_lost_s` (120 s) is **lost**: its jobs and the queued jobs that need it are failed (so
   their batons fire), a human is paged once per outage, and its runs are remembered as orphans
   whose models are unloaded when it answers again. When it answers, everything resumes on its
-  own; no `clear_safe()` is needed.
+  own; no `clear_safe()` is needed, and the page about the outage is resolved by gpud (so is a
+  `brain_blocked` page once a brain is home). An engine whose adapter can start it is started
+  again: after `engine_revive_after_s` (30 s) without an answer gpud calls the adapter's optional
+  `revive()`, then again after 60 s, 120 s, ... up to an hour apart, for as long as the engine
+  stays down (an `engine_revive` event each time). The mlx-serve adapter's `revive()` runs the
+  owner's `mlx_start_cmd` from `config.json` (an argument list such as
+  `["/usr/bin/open", "-g", "-a", "/Applications/MLX-Serve.app"]`; empty by default, and then gpud
+  never starts it). It only ever starts a server that does not answer; nothing is stopped or
+  restarted, and nothing is started in SAFE mode or while gpud sleeps.
+- **Sleep.** `python3 -m foreman.cli sleep [--note TEXT]` (or `/sleep` from the phone) puts gpud to
+  sleep until `wake`: it dispatches nothing, lets what already runs finish, then unloads every
+  model it loaded itself, its brain included (someone else's are never touched), does not plan,
+  and pages nobody about a missing engine or brain. What is queued or submitted meanwhile waits.
+  The state is a column of `supervisor_state`, so it holds across restarts of gpud and of the
+  machine; stopping the LaunchAgent does not (launchd starts it again at the next login, and an
+  awake gpud brings its brain home). After `wake` an engine that was down gets a fresh
+  `engine_lost_s` before it is declared lost.
 - **Every job** is handled inside a boundary. An unexpected exception is a fault charged to that
   job; after `max_job_faults` the job is failed with reason `supervisor_error` (a running job is
   still cancelled and unloaded first), so its `on_failure` fires. If even that raises, the job is
@@ -470,6 +486,8 @@ python3 -m foreman.cli jobs                         # brain verdicts and failure
 python3 -m foreman.cli events --tail 40             # the append-only event log
 python3 -m foreman.cli cancel 12                    # graceful: gpud closes the stream, then unloads
 python3 -m foreman.cli clear-safe                   # a human leaving SAFE mode
+python3 -m foreman.cli sleep --note "the host is needed"   # start nothing, unload Foreman's own models
+python3 -m foreman.cli wake                         # run the queue again, bring the brain home
 ```
 
 The owner's side of the planner (`review`, `verdict`, `ship`, `resolve`, `templates`, `planner`,
@@ -994,10 +1012,14 @@ reach the prompt only as `<untrusted>` data.
   true (`FOREMAN_KEEP_RAW_FRAMES=1`). A failed or missing mux keeps the raw frames, and so does
   an MP4 whose top-level boxes are truncated or lack `ftyp`, `moov` or `mdat`
   (`retention.mp4_complete`; ffmpeg exiting 0 is not enough).
-- The run directories of rejected items are pruned 7 days after the verdict. Items that waited 14
-  days in the review queue expire and are pruned; failed items are pruned 14 days after they
-  ended. Deletion is confined to directories strictly inside the artifacts root (resolved, never
-  a symlink), so a path in the database cannot point it anywhere else.
+- The run directories of rejected items are pruned 7 days after the verdict, and those of failed
+  items 14 days after they ended. A finished draft that waited 14 days in the review queue
+  expires, but only its working files are deleted then: the files it was sent for review with
+  (the item's artifacts: an ad's final MP4, QA frames and manifest) stay `keep_final_days` (180)
+  longer, so a deliverable the owner never got round to is not lost with the takes it was cut
+  from (`keep_final_days: 0` deletes everything at expiry). The phone warns once, two days before
+  a draft expires. Deletion is confined to directories strictly inside the artifacts root
+  (resolved, never a symlink), so a path in the database cannot point it anywhere else.
 - **Disk guard.** The planner admits nothing, and logs why, while the internal disk has less than
   300 GB free or the artifacts directory holds more than `artifacts_cap_gb` (150 GB). A probe that
   fails, or gives anything but two finite non-negative numbers (a NaN compares false with every
@@ -1211,8 +1233,16 @@ previews are off, and the caption stays inside Telegram's 1024 characters.
 - Forwarded messages are never commands, notes or pairing codes, even from the owner.
 - `/queue` sends every draft still awaiting a verdict and every open page again (the older copy
   loses its buttons). `/status` shows gpud's mode and last tick, the planner, the review queue and
-  the week's caps per template. `/pause` and `/resume` pause or resume the planner only. `/help`
-  lists them. Other text gets one polite pointer to the commands per 10 minutes.
+  the week's caps per template. `/pause` and `/resume` pause or resume the planner only. `/sleep`
+  and `/wake` are the CLI's `sleep` and `wake` (gpud starts nothing and unloads its own models).
+  `/help` lists them. Other text gets one polite pointer to the commands per 10 minutes.
+- **Reminders.** A page that means Foreman cannot work until someone acts (`engine_lost`,
+  `brain_blocked`, `safe_mode`) is sent again while it stays open: after `page_repeat_h` (6)
+  hours, then at twice the gap each time, at most a day apart (`page_repeat_h: 0` sends it once).
+  The older copy loses its buttons, as with `/queue`. A page gpud resolves by itself (the engine
+  answers again, a brain is home) stops. A draft that leaves the review queue within
+  `expiry_warn_days` (2) gets one warning, as a reply to it. Nothing is repeated while Foreman
+  sleeps.
 
 ### Security
 
@@ -1551,8 +1581,16 @@ are interrupted and removed before the next job. A server that is already up che
 rule again before every job and graph, and a gpud shutdown stops it. Its catalog model is `solo_media`: gpud unloads its own
 mlx-serve media models before starting it and stops it before loading any other media model, and
 the adapter refuses to start (deferred, then an infrastructure failure) while mlx-serve holds any
-media model, someone else's included, or free memory minus `plan_gb` would fall under the
-headroom. A ComfyUI that Foreman did not start is never used or signalled, and mlx-serve is never
+media model, someone else's included, free memory minus `plan_gb` would fall under the
+headroom, or the kernel reports memory pressure (`kern.memorystatus_vm_pressure_level` at warning
+or critical). The adapter is also the one thing that stops ComfyUI for memory: while a graph runs
+it reads the host every 5 s, and a critical pressure level, less than `run_floor_gb` (12) free
+twice in a row, or swap grown by more than `swap_growth_gb` (4) since the job began stops the
+server and fails the run as `engine_error` (infrastructure). Swap already in use before the job
+is not counted against it. ComfyUI is then not started again for `mem_cooldown_s` (300 s), so the
+retry waits in the queue for memory instead of failing the same way; a server killed with a
+SIGKILL Foreman did not send is treated the same. No separate watchdog script should stop
+ComfyUI: gpud would only see a crash. A ComfyUI that Foreman did not start is never used or signalled, and mlx-serve is never
 signalled at all.
 
 Graphs are JSON templates in ComfyUI's API format in `comfyui_options.graphs_dir` (default

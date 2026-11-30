@@ -5,7 +5,10 @@ clip is about 330 MB of raw rgb8 frames.
     audio.wav, video.json and output.mp4), unless keep_raw_frames is set. A failed mux keeps it,
     and so does an MP4 whose box structure is truncated or incomplete (mp4_complete).
   * Planner items: artifacts of rejected items are pruned 7 days after the verdict, and those of
-    items nobody reviewed (expired in the review queue, or failed) after 14 days.
+    failed items after 14 days. A finished draft nobody reviewed leaves the review queue after 14
+    days too, but only its working files go then: the files it was reviewed by (an ad's final
+    MP4, its QA frames and manifest) stay for keep_final_days more (180), so a deliverable the
+    owner never got round to is not lost with the takes it was cut from.
   * The planner admits nothing while the internal disk has less than min_disk_free_gb free or the
     artifacts directory holds more than artifacts_cap_gb, counting what the work still in flight
     and the work admitted earlier in the same tick may write (estimate_bytes): the reading is
@@ -26,6 +29,7 @@ from . import ledger
 from .policy import number
 
 DAY = 86400.0
+RAW_SUFFIXES = (".rgb",)  # raw frames (about 330 MB a clip): never among the files an expired draft keeps
 
 
 def drop_raw_frames(art: dict, keep_raw: bool, note=lambda line: None) -> dict:
@@ -163,21 +167,71 @@ def prune_dirs(dirs, root: str) -> dict:
     return {"removed": removed, "skipped": skipped, "bytes": freed}
 
 
+def prune_but(dirs, root: str, keep) -> dict:
+    """Delete everything in the run directories strictly inside `root` except the files in `keep`
+    (and the directories that still hold one). Same confinement as prune_dirs: never a symlinked
+    directory, never the root, never outside it; a kept path outside the directories keeps nothing.
+    Returns {"removed": files deleted, "kept": files kept, "skipped", "bytes"}."""
+    keep = {os.path.realpath(p) for p in keep or [] if isinstance(p, str) and p}
+    removed, kept, skipped, freed = 0, set(), [], 0
+    tops = [d for d in dict.fromkeys(dirs or []) if isinstance(d, str) and d]
+    for d in sorted(tops, key=len, reverse=True):  # a directory inside another is done first
+        if not root or os.path.islink(d) or not _inside(d, root):
+            skipped.append(d)
+            continue
+        if not os.path.isdir(d):
+            continue
+        for dirpath, dirnames, files in os.walk(d, topdown=False):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                if os.path.realpath(full) in keep and not os.path.islink(full):
+                    kept.add(os.path.realpath(full))  # a directory listed with its parent is walked twice
+                    continue
+                try:
+                    size = os.lstat(full).st_size
+                    os.remove(full)
+                    removed, freed = removed + 1, freed + size
+                except OSError:
+                    pass
+            for name in dirnames:
+                sub = os.path.join(dirpath, name)
+                try:
+                    os.unlink(sub) if os.path.islink(sub) else os.rmdir(sub)  # only when empty
+                except OSError:
+                    pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return {"removed": removed, "kept": len(kept), "skipped": skipped, "bytes": freed}
+
+
 def prune_due(store, now: float, root: str, cfg) -> list:
     """Prune planner items whose retention ran out. Returns [(item id, why, bytes)]."""
     done = []
+    keep_days = float(getattr(cfg, "keep_final_days", 0.0) or 0.0)
 
-    def prune(it: dict, why: str, new_state: str | None = None) -> None:
+    def prune(it: dict, why: str, new_state: str | None = None, keep_finals: bool = False) -> None:
         if new_state:  # leave the review queue first, so a verdict racing this sees a settled state
             with store.tx():
                 if not ledger.update_item(store, it["id"], expect_state=it["state"], state=new_state):
                     return
                 store.event(now, "item_expired", it["job_id"], item=it["id"], template=it["template_id"])
-        res = prune_dirs(it.get("artifact_dirs") or [], root)
-        with store.tx():
-            ledger.update_item(store, it["id"], pruned_at=now)
-            store.event(now, "artifacts_pruned", it["job_id"], item=it["id"], why=why, removed=len(res["removed"]),
-                        skipped=len(res["skipped"]), bytes=res["bytes"])
+        dirs = it.get("artifact_dirs") or []
+        finals = [p for p in it.get("artifacts") or [] if isinstance(p, str) and os.path.isfile(p)
+                  and not p.lower().endswith(RAW_SUFFIXES)] if keep_finals else []
+        if finals:  # the working files go; what the owner was sent to review stays keep_final_days more
+            res = prune_but(dirs, root, finals)
+            with store.tx():
+                store.event(now, "artifacts_pruned", it["job_id"], item=it["id"],
+                            why=f"{why}; its final files are kept {keep_days:g} more days",
+                            removed=res["removed"], kept=res["kept"], skipped=len(res["skipped"]), bytes=res["bytes"])
+        else:
+            res = prune_dirs(dirs, root)
+            with store.tx():
+                ledger.update_item(store, it["id"], pruned_at=now)
+                store.event(now, "artifacts_pruned", it["job_id"], item=it["id"], why=why, removed=len(res["removed"]),
+                            skipped=len(res["skipped"]), bytes=res["bytes"])
         done.append((it["id"], why, res["bytes"]))
 
     def since(it: dict, key: str) -> float:
@@ -189,7 +243,11 @@ def prune_due(store, now: float, root: str, cfg) -> list:
             prune(it, f"rejected {cfg.prune_rejected_days:g}+ days ago")
     for it in ledger.items(store, "review"):
         if since(it, "produced_at") <= now - cfg.prune_unreviewed_days * DAY:
-            prune(it, f"never reviewed in {cfg.prune_unreviewed_days:g} days", new_state="expired")
+            prune(it, f"never reviewed in {cfg.prune_unreviewed_days:g} days", new_state="expired",
+                  keep_finals=keep_days > 0)
+    for it in ledger.items(store, "expired"):
+        if it.get("pruned_at") is None and since(it, "produced_at") <= now - (cfg.prune_unreviewed_days + keep_days) * DAY:
+            prune(it, f"expired unreviewed {keep_days:g}+ days ago")
     for it in ledger.items(store, "failed"):
         if it.get("pruned_at") is None and since(it, "finished_at") <= now - cfg.prune_unreviewed_days * DAY:
             prune(it, f"failed {cfg.prune_unreviewed_days:g}+ days ago")

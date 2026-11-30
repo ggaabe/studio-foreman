@@ -8,6 +8,8 @@
     python3 -m foreman.cli events [--tail 30] [--job ID]
     python3 -m foreman.cli cancel JOB_ID
     python3 -m foreman.cli clear-safe
+    python3 -m foreman.cli sleep [--note TEXT]            start nothing, unload Foreman's own models (holds across restarts)
+    python3 -m foreman.cli wake                           run the queue again, bring the brain home
 
 The planner's loop (see README "Planner"):
 
@@ -79,6 +81,46 @@ def _when(wall) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wall)) if wall else "-"
 
 
+ASLEEP_NOTE = "Foreman is asleep: this waits in the queue until `python3 -m foreman.cli wake`"
+
+
+def _wall_of(st: dict, t) -> float | None:
+    """The wall-clock time of a supervisor time `t`, from the last tick's pair of readings."""
+    if t is None or st.get("t_now") is None or st.get("t_wall") is None:
+        return None
+    return st["t_wall"] - (st["t_now"] - t)
+
+
+def cmd_sleep(cfg, note) -> int:
+    sup = _client(cfg)
+    try:
+        changed = sup.sleep(note)
+        busy = [j for j in sup.store.jobs("starting", "running", "cancelling")]
+        queued = len(sup.store.queued_jobs())
+    finally:
+        sup.close()
+    print("Foreman is asleep" if changed else "Foreman was asleep already")
+    print("  it starts nothing new and unloads every model it loaded itself, its brain included (your own models "
+          "are never touched)")
+    if busy:
+        print(f"  {len(busy)} job(s) running now finish first: " + ", ".join(f"{j.id} {_p(j.kind, 30)}" for j in busy[:6]))
+    if queued:
+        print(f"  {queued} queued job(s) wait for `wake`")
+    print("  this holds across restarts; `python3 -m foreman.cli wake` ends it")
+    return 0
+
+
+def cmd_wake(cfg) -> int:
+    sup = _client(cfg)
+    try:
+        changed = sup.wake()
+    finally:
+        sup.close()
+    print("Foreman is awake: gpud runs the queue again and brings its brain home on its next tick" if changed
+          else "Foreman was awake already")
+    return 0
+
+
 def _short(model) -> str:
     return _p(str(model).split("/")[-1]) if model else "-"
 
@@ -90,10 +132,13 @@ def _submit(cfg, req: dict) -> int:
     sup = _client(cfg)
     try:
         job = sup.submit(req["kind"], req["requires"], req["payload"], req["on_success"], req["on_failure"])
+        asleep = bool(sup.store.state()["asleep"])
     finally:
         sup.close()
     print(f"job {job} queued: {req['kind']} on {req['requires']} "
           f"(expected {req['payload']['expected_s']:.0f}s; gpud picks it up on its next tick)")
+    if asleep:
+        print(ASLEEP_NOTE)
     return job
 
 
@@ -114,6 +159,9 @@ def cmd_status(cfg, live: bool) -> None:
         by_state[j.state] = by_state.get(j.state, 0) + 1
     print(f"db               {cfg.db_path}")
     print(f"mode             {st['mode']}" + (f"  SAFE: {st['safe_reason']}" if st["safe"] else ""))
+    if st["asleep"]:
+        print(f"asleep           since {_when(_wall_of(st, st['asleep_since']))}"
+              + (f" ({_p(st['asleep_note'], 200)})" if st["asleep_note"] else "") + "; `wake` runs the queue again")
     resident = sorted(st["known_resident"] or {})
     print("resident         " + (", ".join(
         f"{_short(m)} ({'gpud' if (owners.get(m) or {}).get('state') == 'owned' else 'loading' if m in owners else 'not gpud'})"
@@ -531,10 +579,13 @@ def cmd_ads(cfg, args) -> int:
             res = ad_pipeline.enqueue(sup, t, args.brief, args.consumer,
                                       {"seconds": args.seconds, "shots": args.shots, "seed": args.seed},
                                       cfg.artifacts_dir, cfg.home, cfg.planner_config(), force=args.force)
+            asleep = bool(sup.store.state()["asleep"])
         finally:
             sup.close()
         print(f"ad {res['ad_id']} queued as job {res['job_id']} (item {res['item']}); gpud runs it step by step. "
               f"Work directory: {res['workdir']}")
+        if asleep:
+            print(ASLEEP_NOTE)
         return 0
     if args.action == "models":
         from .httpio import json_call
@@ -644,6 +695,9 @@ def main(argv=None) -> int:
     c = sub.add_parser("cancel", help="cancel a queued or running job")
     c.add_argument("job_id", type=int)
     sub.add_parser("clear-safe", help="leave SAFE mode (a human decision)")
+    sl = sub.add_parser("sleep", help="start nothing and unload Foreman's own models until `wake` (holds across restarts)")
+    sl.add_argument("--note", help="why (shown by status)")
+    sub.add_parser("wake", help="end `sleep`: run the queue again and bring the brain home")
     r = sub.add_parser("review", help="items awaiting your verdict")
     r.add_argument("--all", action="store_true", help="also show recently decided items")
     vd = sub.add_parser("verdict", help="accept or reject a reviewed item (updates P(ship)); retract undoes one")
@@ -733,6 +787,10 @@ def main(argv=None) -> int:
             finally:
                 sup.close()
             print("SAFE mode cleared; every brain gets a fresh set of load attempts")
+        elif args.cmd == "sleep":
+            return cmd_sleep(cfg, args.note)
+        elif args.cmd == "wake":
+            return cmd_wake(cfg)
         elif args.cmd == "review":
             cmd_review(cfg, args.all)
         elif args.cmd == "verdict":
